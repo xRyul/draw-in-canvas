@@ -80,6 +80,7 @@ export interface DrawInCanvasSettings {
 	strokeOpacity: number;
 	beautifulStrokes: boolean;
 	usePenCursorFallback: boolean;
+	palmRejection: boolean;
 	allowTinyCanvasElements: boolean;
 	strokeThinning: number;
 	strokeStreamline: number;
@@ -95,6 +96,7 @@ export const DEFAULT_SETTINGS: DrawInCanvasSettings = {
 	strokeOpacity: DEFAULT_STROKE_OPACITY,
 	beautifulStrokes: false,
 	usePenCursorFallback: true,
+	palmRejection: true,
 	allowTinyCanvasElements: false,
 	strokeThinning: DEFAULT_FREEHAND_THINNING,
 	strokeStreamline: DEFAULT_FREEHAND_STREAMLINE,
@@ -163,6 +165,7 @@ export function normalizeDrawInCanvasSettings(
 		strokeOpacity: normalizeStrokeOpacity(savedSettings.strokeOpacity),
 		beautifulStrokes: savedSettings.beautifulStrokes === true,
 		usePenCursorFallback: savedSettings.usePenCursorFallback !== false,
+		palmRejection: savedSettings.palmRejection !== false,
 		allowTinyCanvasElements: savedSettings.allowTinyCanvasElements === true,
 		strokeThinning: normalizeFreehandSliderValue("strokeThinning", savedSettings.strokeThinning),
 		strokeStreamline: normalizeFreehandSliderValue("strokeStreamline", savedSettings.strokeStreamline),

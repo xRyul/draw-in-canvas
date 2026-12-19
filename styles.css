@@ -1464,8 +1464,8 @@ body.draw-in-canvas-color-palette-open .tooltip {
 	top: 0;
 	left: 0;
 	z-index: 1000;
-	width: 1px;
-	height: 1px;
+	width: 1000px;
+	height: 1000px;
 	overflow: visible;
 	pointer-events: none;
 }

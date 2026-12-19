@@ -119,6 +119,14 @@ import {
 	getCanvasStrokeHandwritingForScreenPixels,
 	getCanvasStrokeWidthForScreenPixels,
 } from "./stroke-width.ts";
+import {
+	getNativeCanvasPointFromEvent,
+	getNativeCanvasScreenScale,
+	getNativeCanvasViewportBounds,
+	getNativeClientPointFromCanvasPosition,
+	type NativeCanvasCoordinateSource,
+} from "./canvas-coordinates.ts";
+import {StylusPriorityPalmRejection} from "./palm-rejection.ts";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
@@ -387,7 +395,7 @@ interface NativeEdgePathOverride {
 	patchedPathData: string;
 }
 
-interface NativeCanvasViewport {
+interface NativeCanvasViewport extends NativeCanvasCoordinateSource {
 	getViewportBBox?: () => StrokeBounds | null;
 }
 
@@ -548,7 +556,9 @@ export class DrawingLayer {
 	private activeStrokePathEl: SVGPathElement | null = null;
 	private activeStrokePreviewFrameId: number | null = null;
 	private activeStrokePointerId: number | null = null;
+	private activeStrokePointerType: string | null = null;
 	private activeStrokeHasPressure = false;
+	private readonly stylusPriorityPalmRejection = new StylusPriorityPalmRejection();
 	private activeStrokePreviewCommittedPointIndex = 0;
 	private readonly activeStrokePreviewChunkPathEls: SVGPathElement[] = [];
 	private readonly selectedStrokeIds = new Set<string>();
@@ -3457,6 +3467,8 @@ export class DrawingLayer {
 			return;
 		}
 
+		this.syncRenderLayerSize();
+
 		const tiledRasterRequest = this.getTiledRasterRenderRequest();
 
 		if (tiledRasterRequest) {
@@ -3926,14 +3938,50 @@ private hasPendingRasterTileWork(): boolean {
 	}
 
 	private getRenderViewportBounds(): StrokeBounds | null {
-		const nativeCanvas = (this.target.view as CanvasViewWithCanvasViewport).canvas;
+		const nativeCanvas = this.getNativeCanvas();
 		const nativeViewportBounds = nativeCanvas?.getViewportBBox?.();
 
 		if (nativeViewportBounds && isFiniteBounds(nativeViewportBounds)) {
 			return nativeViewportBounds;
 		}
 
+		const calculatedNativeViewportBounds = getNativeCanvasViewportBounds(nativeCanvas);
+
+		if (calculatedNativeViewportBounds) {
+			return calculatedNativeViewportBounds;
+		}
+
 		return this.getSvgScreenViewportBounds();
+	}
+
+	private syncRenderLayerSize(): void {
+		if (!this.svgEl) {
+			return;
+		}
+
+		const viewportBounds = this.getRenderViewportBounds();
+
+		if (!viewportBounds) {
+			return;
+		}
+
+		const width = viewportBounds.maxX - viewportBounds.minX;
+		const height = viewportBounds.maxY - viewportBounds.minY;
+
+		if (!(width > 0) || !(height > 0) || !Number.isFinite(width) || !Number.isFinite(height)) {
+			return;
+		}
+
+		const widthPx = `${width}px`;
+		const heightPx = `${height}px`;
+
+		if (this.svgEl.style.width !== widthPx) {
+			this.svgEl.style.width = widthPx;
+		}
+
+		if (this.svgEl.style.height !== heightPx) {
+			this.svgEl.style.height = heightPx;
+		}
 	}
 
 	private getSvgScreenViewportBounds(): StrokeBounds | null {
@@ -4459,9 +4507,7 @@ private hasPendingRasterTileWork(): boolean {
 	}
 
 	private getRasterBitmapScale(): number {
-		const matrix = this.svgEl?.getScreenCTM();
-		const screenScale = matrix ? getSvgScreenScale(matrix) : 1;
-		return getRasterDevicePixelRatio(window.devicePixelRatio) * screenScale;
+		return getRasterDevicePixelRatio(window.devicePixelRatio) * this.getCanvasScreenScale();
 	}
 
 	private renderStrokesToRasterCanvas(
@@ -4853,7 +4899,15 @@ private hasPendingRasterTileWork(): boolean {
 	}
 
 	private readonly handlePointerDown = (event: PointerEvent): void => {
+		this.observeDrawingInputPointerType(event);
+
 		if (event.button !== 0 || !this.captureEl) {
+			return;
+		}
+
+		if (this.shouldRejectPalmInput(event)) {
+			event.preventDefault();
+			event.stopPropagation();
 			return;
 		}
 
@@ -4899,6 +4953,7 @@ private hasPendingRasterTileWork(): boolean {
 		this.activeStrokeGroupEl = strokeGroupEl;
 		this.activeStrokePathEl = activeStrokePathEl;
 		this.activeStrokePointerId = event.pointerId;
+		this.activeStrokePointerType = event.pointerType;
 		this.activeStrokeHasPressure = point.pressure !== undefined;
 		this.initializeActiveStrokePreviewState();
 		this.addStroke(stroke);
@@ -4906,7 +4961,14 @@ private hasPendingRasterTileWork(): boolean {
 	};
 
 	private readonly handlePointerMove = (event: PointerEvent): void => {
+		this.observeDrawingInputPointerType(event);
 		this.showPenCursorFromEvent(event);
+
+		if (this.shouldRejectPalmInput(event)) {
+			event.preventDefault();
+			event.stopPropagation();
+			return;
+		}
 
 		if (!this.activeStroke || !this.activeStrokeGroupEl || event.pointerId !== this.activeStrokePointerId) {
 			return;
@@ -4922,6 +4984,14 @@ private hasPendingRasterTileWork(): boolean {
 	};
 
 	private readonly handlePointerUp = (event: PointerEvent): void => {
+		this.observeDrawingInputPointerType(event);
+
+		if (this.shouldRejectPalmInput(event)) {
+			event.preventDefault();
+			event.stopPropagation();
+			return;
+		}
+
 		if (!this.activeStroke || event.pointerId !== this.activeStrokePointerId) {
 			if (event.type === "pointercancel") {
 				this.hidePenCursor();
@@ -7023,6 +7093,7 @@ private hasPendingRasterTileWork(): boolean {
 		this.activeStrokeGroupEl = null;
 		this.activeStrokePathEl = null;
 		this.activeStrokePointerId = null;
+		this.activeStrokePointerType = null;
 		this.activeStrokeHasPressure = false;
 		this.resetActiveStrokePreviewState();
 		activeStrokeGroupEl?.remove();
@@ -7309,13 +7380,7 @@ private hasPendingRasterTileWork(): boolean {
 	}
 
 	private positionStrokeScaleMenu(bounds: StrokeBounds): void {
-		if (!this.svgEl || !this.strokeScaleMenuContainerEl) {
-			return;
-		}
-
-		const matrix = this.svgEl.getScreenCTM();
-
-		if (!matrix) {
+		if (!this.strokeScaleMenuContainerEl) {
 			return;
 		}
 
@@ -7326,16 +7391,14 @@ private hasPendingRasterTileWork(): boolean {
 			formatCssPixels(Math.max(0, wrapperRect.width - STROKE_SCALE_MENU_MARGIN * 2)),
 		);
 		const menuSize = this.getStrokeScaleMenuSize();
-		const topPoint = this.svgEl.createSVGPoint();
-		topPoint.x = (bounds.minX + bounds.maxX) / 2;
-		topPoint.y = bounds.minY;
+		const centerX = (bounds.minX + bounds.maxX) / 2;
+		const topClientPoint = this.canvasPositionToClientPoint({x: centerX, y: bounds.minY});
+		const bottomClientPoint = this.canvasPositionToClientPoint({x: centerX, y: bounds.maxY});
 
-		const bottomPoint = this.svgEl.createSVGPoint();
-		bottomPoint.x = topPoint.x;
-		bottomPoint.y = bounds.maxY;
+		if (!topClientPoint || !bottomClientPoint) {
+			return;
+		}
 
-		const topClientPoint = topPoint.matrixTransform(matrix);
-		const bottomClientPoint = bottomPoint.matrixTransform(matrix);
 		const minLeft = STROKE_SCALE_MENU_MARGIN;
 		const maxLeft = Math.max(minLeft, wrapperRect.width - menuSize.width - STROKE_SCALE_MENU_MARGIN);
 		const left = clamp(topClientPoint.x - wrapperRect.left - menuSize.width / 2, minLeft, maxLeft);
@@ -8069,27 +8132,63 @@ private hasPendingRasterTileWork(): boolean {
 		return this.createCanvasPointMapper()?.(event) ?? null;
 	}
 
-	private createCanvasPointMapper(): CanvasPointMapper | null {
+	private canvasPositionToClientPoint(position: {x: number; y: number}): {x: number; y: number} | null {
+		const nativePoint = getNativeClientPointFromCanvasPosition(this.getNativeCanvas(), position);
+
+		if (nativePoint) {
+			return nativePoint;
+		}
+
 		if (!this.svgEl) {
 			return null;
 		}
 
 		const matrix = this.svgEl.getScreenCTM();
 
+		if (!matrix) {
+			return null;
+		}
+
+		const point = this.svgEl.createSVGPoint();
+		point.x = position.x;
+		point.y = position.y;
+		const clientPoint = point.matrixTransform(matrix);
+		return {x: clientPoint.x, y: clientPoint.y};
+	}
+
+	private createCanvasPointMapper(): CanvasPointMapper | null {
+		if (!this.svgEl) {
+			return null;
+		}
+
+		const nativeCanvas = this.getNativeCanvas();
+		let fallbackMapper: CanvasPointMapper | null = null;
+		const matrix = this.svgEl.getScreenCTM();
+
 		if (matrix) {
 			const inverseMatrix = matrix.inverse();
 			const point = this.svgEl.createSVGPoint();
 
-			return (event: PointerEvent) => {
+			fallbackMapper = (event: PointerEvent) => {
 				point.x = event.clientX;
 				point.y = event.clientY;
 				const canvasPoint = point.matrixTransform(inverseMatrix);
 				return createStrokePoint(canvasPoint.x, canvasPoint.y, event);
 			};
+		} else {
+			const rect = this.svgEl.getBoundingClientRect();
+			fallbackMapper = (event: PointerEvent) => createStrokePoint(event.clientX - rect.left, event.clientY - rect.top, event);
 		}
 
-		const rect = this.svgEl.getBoundingClientRect();
-		return (event: PointerEvent) => createStrokePoint(event.clientX - rect.left, event.clientY - rect.top, event);
+		return (event: PointerEvent) => {
+			const nativePoint = getNativeCanvasPointFromEvent(nativeCanvas, event);
+
+			if (nativePoint) {
+				return createStrokePoint(nativePoint.x, nativePoint.y, event);
+			}
+
+			return fallbackMapper(event);
+		};
 	}
 
 	private scheduleSave(): void {
@@ -8304,8 +8403,53 @@ private hasPendingRasterTileWork(): boolean {
 	}
 
 	private getCanvasScreenScale(): number {
+		const nativeScale = getNativeCanvasScreenScale(this.getNativeCanvas());
+
+		if (nativeScale !== null) {
+			return nativeScale;
+		}
+
 		const matrix = this.svgEl?.getScreenCTM();
 		return matrix ? getSvgScreenScale(matrix) : 1;
+	}
+
+	private getNativeCanvas(): NativeCanvasViewport | null | undefined {
+		return (this.target.view as CanvasViewWithCanvasViewport).canvas;
+	}
+
+	private observeDrawingInputPointerType(event: PointerEvent): void {
+		const didDetectPen = this.stylusPriorityPalmRejection.observePointerType(event.pointerType);
+
+		if (didDetectPen && this.settings.palmRejection) {
+			this.discardActiveTouchStroke();
+		}
+	}
+
+	private shouldRejectPalmInput(event: PointerEvent): boolean {
+		return this.settings.palmRejection && !this.stylusPriorityPalmRejection.shouldAcceptPointerType(event.pointerType);
+	}
+
+	private discardActiveTouchStroke(): void {
+		if (!this.activeStroke || this.activeStrokePointerType !== "touch") {
+			return;
+		}
+
+		const activeStroke = this.activeStroke;
+		const activePointerId = this.activeStrokePointerId;
+		this.cancelActiveStrokePreviewUpdate();
+		this.removeStroke(activeStroke.id);
+		this.activeStrokeGroupEl?.remove();
+		this.activeStroke = null;
+		this.activeStrokeGroupEl = null;
+		this.activeStrokePathEl = null;
+		this.activeStrokePointerId = null;
+		this.activeStrokePointerType = null;
+		this.activeStrokeHasPressure = false;
+		this.resetActiveStrokePreviewState();
+
+		if (activePointerId !== null && this.captureEl?.hasPointerCapture(activePointerId)) {
+			this.captureEl.releasePointerCapture(activePointerId);
+		}
 	}
 
 	private hideStaleElements(): void {
