@@ -205,6 +205,12 @@ export default class DrawInCanvasPlugin extends Plugin {
 		void this.saveSettings();
 	}
 
+	setPalmRejection(enabled: boolean): void {
+		this.settings.palmRejection = enabled;
+		this.refreshActiveLayerSettings();
+		void this.saveSettings();
+	}
+
 	setAllowTinyCanvasElements(enabled: boolean): void {
 		this.settings.allowTinyCanvasElements = enabled;
 		this.refreshActiveLayerSettings();

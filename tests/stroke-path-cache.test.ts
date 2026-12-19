@@ -21,6 +21,7 @@ const SETTINGS: DrawInCanvasSettings = {
 	strokeTaperStart: 0,
 	strokeTaperEnd: 0,
 	usePenCursorFallback: false,
+	palmRejection: false,
 	allowTinyCanvasElements: false,
 };
 
