@@ -127,6 +127,7 @@ import {
 	type NativeCanvasCoordinateSource,
 } from "./canvas-coordinates.ts";
 import {StylusPriorityPalmRejection} from "./palm-rejection.ts";
+import {isPenEraserPointerEvent} from "./stylus-input.ts";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
@@ -385,6 +386,14 @@ interface NativeSelectionDragState {
 	hasMoved: boolean;
 }
 
+interface EraserDragState {
+	pointerId: number;
+	erasedStrokes: CanvasStroke[];
+	erasedIndices: number[];
+	erasedStrokeIds: Set<string>;
+	originalIndexByStrokeId: Map<string, number>;
+}
+
 interface SelectionBounds {
 	bounds: StrokeBounds;
 	padding: number;
@@ -570,6 +579,7 @@ export class DrawingLayer {
 	private dragState: StrokeDragState | null = null;
 	private resizeState: StrokeResizeState | null = null;
 	private nativeSelectionDragState: NativeSelectionDragState | null = null;
+	private eraserDragState: EraserDragState | null = null;
 	private mutationObserver: MutationObserver | null = null;
 	private isObservingCanvasAttributes: boolean | null = null;
 	private domSyncFrameId: number | null = null;
@@ -4901,6 +4911,10 @@ private hasPendingRasterTileWork(): boolean {
 	private readonly handlePointerDown = (event: PointerEvent): void => {
 		this.observeDrawingInputPointerType(event);
 
+		if (isPenEraserPointerEvent(event)) {
+			return;
+		}
+
 		if (event.button !== 0 || !this.captureEl) {
 			return;
 		}
@@ -6472,6 +6486,17 @@ private hasPendingRasterTileWork(): boolean {
 	};
 
 	private readonly handleStrokePointerDown = (event: PointerEvent): void => {
+		if (isPenEraserPointerEvent(event)) {
+			this.handleEraserPointerDown(event);
+			return;
+		}
+
+		if (this.eraserDragState) {
+			event.preventDefault();
+			event.stopPropagation();
+			return;
+		}
+
 		if (this.captureEl || event.button !== 0) {
 			return;
 		}
@@ -6528,6 +6553,11 @@ private hasPendingRasterTileWork(): boolean {
 	};
 
 	private readonly handleStrokePointerMove = (event: PointerEvent): void => {
+		if (this.eraserDragState && event.pointerId === this.eraserDragState.pointerId) {
+			this.handleEraserPointerMove(event);
+			return;
+		}
+
 		if (this.resizeState && event.pointerId === this.resizeState.pointerId) {
 			this.handleStrokeResizePointerMove(event, this.resizeState);
 			return;
@@ -6547,6 +6577,11 @@ private hasPendingRasterTileWork(): boolean {
 	};
 
 	private readonly handleStrokePointerUp = (event: PointerEvent): void => {
+		if (this.eraserDragState && event.pointerId === this.eraserDragState.pointerId) {
+			this.handleEraserPointerUp(event);
+			return;
+		}
+
 		if (this.resizeState && event.pointerId === this.resizeState.pointerId) {
 			this.handleStrokeResizePointerUp(event, this.resizeState);
 			return;
@@ -6820,6 +6855,108 @@ private hasPendingRasterTileWork(): boolean {
 		this.hasPendingSave = true;
 		this.scheduleSave();
 		this.updateInteractionCursorFromEvent(event);
+	}
+
+	private handleEraserPointerDown(event: PointerEvent): void {
+		if (this.eraserDragState || this.isSpaceKeyPressed || isCanvasControlTarget(event.target)) {
+			return;
+		}
+
+		const point = this.clientPointToCanvasPoint(event);
+
+		if (!point) {
+			return;
+		}
+
+		event.preventDefault();
+		event.stopPropagation();
+
+		if (this.strokeInteractionEl) {
+			trySetPointerCapture(this.strokeInteractionEl, event.pointerId);
+		}
+
+		const originalIndexByStrokeId = new Map<string, number>();
+		this.drawingData.strokes.forEach((stroke, index) => originalIndexByStrokeId.set(stroke.id, index));
+		this.eraserDragState = {
+			pointerId: event.pointerId,
+			erasedStrokes: [],
+			erasedIndices: [],
+			erasedStrokeIds: new Set<string>(),
+			originalIndexByStrokeId,
+		};
+
+		this.eraseStrokesAtPoint(point, this.eraserDragState);
+	}
+
+	private handleEraserPointerMove(event: PointerEvent): void {
+		const state = this.eraserDragState;
+
+		if (!state) {
+			return;
+		}
+
+		event.preventDefault();
+		event.stopPropagation();
+		const coalescedEvents = getCoalescedPointerEvents(event);
+		const events = coalescedEvents.length > 0 ? coalescedEvents : [event];
+
+		for (const coalescedEvent of events) {
+			const point = this.clientPointToCanvasPoint(coalescedEvent);
+
+			if (point) {
+				this.eraseStrokesAtPoint(point, state);
+			}
+		}
+	}
+
+	private handleEraserPointerUp(event: PointerEvent): void {
+		const state = this.eraserDragState;
+
+		if (!state) {
+			return;
+		}
+
+		event.preventDefault();
+		event.stopPropagation();
+
+		if (this.strokeInteractionEl?.hasPointerCapture(event.pointerId)) {
+			this.strokeInteractionEl.releasePointerCapture(event.pointerId);
+		}
+
+		this.eraserDragState = null;
+
+		if (state.erasedStrokes.length === 0) {
+			return;
+		}
+
+		const entries = state.erasedStrokes
+			.map((stroke, index) => ({stroke, originalIndex: state.erasedIndices[index] ?? 0}))
+			.sort((a, b) => a.originalIndex - b.originalIndex);
+
+		this.pushHistory({
+			type: "delete-strokes",
+			strokes: entries.map((entry) => entry.stroke),
+			indices: entries.map((entry) => entry.originalIndex),
+		});
+		this.syncVisibleStrokeElements();
+		this.hasPendingSave = true;
+		this.scheduleSave();
+	}
+
+	private eraseStrokesAtPoint(point: StrokePoint, state: EraserDragState): void {
+		const hitStrokes = this.findStrokesAtPoint(point).filter((stroke) => !state.erasedStrokeIds.has(stroke.id));
+
+		if (hitStrokes.length === 0) {
+			return;
+		}
+
+		for (const stroke of hitStrokes) {
+			state.erasedStrokeIds.add(stroke.id);
+			state.erasedStrokes.push(cloneStroke(stroke));
+			state.erasedIndices.push(state.originalIndexByStrokeId.get(stroke.id) ?? 0);
+		}
+
+		this.removeStrokes(hitStrokes.map((stroke) => stroke.id));
 	}
 
 	private startNativeSelectionDrag(event: PointerEvent, point: StrokePoint): void {
@@ -7870,6 +8007,38 @@ private hasPendingRasterTileWork(): boolean {
 		}
 
 		return null;
+	}
+
+	private findStrokesAtPoint(point: StrokePoint): CanvasStroke[] {
+		const hitTargetPadding = this.getCanvasUnitsForScreenPixels(HIT_TARGET_PADDING);
+		const minHitTargetSize = this.getCanvasUnitsForScreenPixels(MIN_HIT_TARGET_SIZE);
+		const queryRadius = Math.max(hitTargetPadding, minHitTargetSize) / 2;
+		const candidateStrokeIds = this.strokeSpatialIndex.queryBounds(
+			getPointSpatialQueryBounds(point, queryRadius),
+			"descending",
+		);
+		const hitStrokes: CanvasStroke[] = [];
+
+		for (const strokeId of candidateStrokeIds) {
+			const stroke = this.findStroke(strokeId);
+
+			if (!stroke) {
+				continue;
+			}
+
+			const hitThreshold = Math.max(stroke.width + hitTargetPadding, minHitTargetSize) / 2;
+			const bounds = this.getStrokeBounds(stroke);
+
+			if (!bounds || !isPointNearBounds(point, bounds, hitThreshold)) {
+				continue;
+			}
+
+			if (distanceToPolyline(point, stroke.points, hitThreshold) <= hitThreshold) {
+				hitStrokes.push(stroke);
+			}
+		}
+
+		return hitStrokes;
 	}
 
 	private removeStroke(strokeId: string): void {
