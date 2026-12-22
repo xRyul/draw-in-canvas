@@ -1585,3 +1585,8 @@ body.draw-in-canvas-color-palette-open .tooltip {
 	display: none;
 	pointer-events: none;
 }
+
+.draw-in-canvas-capturing .canvas,
+.draw-in-canvas-capturing .canvas * {
+	pointer-events: none !important;
+}

@@ -1,18 +1,18 @@
-import {App, TFile} from "obsidian";
-import {normalizeStrokeHardness, normalizeStrokeOpacity} from "./settings.ts";
+import type {App, TFile} from "obsidian";
+import {normalizeStrokeHardness, normalizeStrokeOpacity} from "./settings-model.ts";
 import {
 	isStrokeHandwriting,
 	normalizeStrokeHandwriting,
 	type StrokeHandwritingSettingsSource,
 } from "./stroke-handwriting.ts";
 import {
-	CanvasDrawingData,
-	CanvasStroke,
+	type CanvasDrawingData,
+	type CanvasStroke,
 	COLOR_HISTORY_LIMIT,
 	DRAWING_DATA_KEY,
 	DRAWING_DATA_VERSION,
-	JsonCanvasDocument,
-	StrokePoint,
+	type JsonCanvasDocument,
+	type StrokePoint,
 	normalizeStrokePressure,
 	createEmptyDrawingData,
 	createStrokeId,
@@ -45,10 +45,30 @@ export async function loadCanvasDrawingDataWithMetadata(
 	return normalizeDrawingData(canvasDocument[DRAWING_DATA_KEY], handwritingFallbackSettings);
 }
 
-export async function saveCanvasDrawingData(app: App, file: TFile, drawingData: CanvasDrawingData): Promise<void> {
-	const canvasDocument = await readJsonCanvasDocument(app, file);
-	canvasDocument[DRAWING_DATA_KEY] = normalizeDrawingData(drawingData).data;
+// Strokes are normalized when loaded and when created from pointer input, so saving
+// must not re-normalize: doing so rebuilds every stroke and point object on each save,
+// which is the dominant main-thread cost on dense canvases.
+//
+// The optional document cache lets callers reuse the non-drawing parts of the canvas
+// document (nodes, edges) across saves instead of re-reading and re-parsing the whole
+// file every time. Callers must invalidate the cache when the file changes externally.
+export interface CanvasDocumentCache {
+	canvasDocument: JsonCanvasDocument | null;
+}
+
+export async function saveCanvasDrawingData(
+	app: App,
+	file: TFile,
+	drawingData: CanvasDrawingData,
+	documentCache?: CanvasDocumentCache,
+): Promise<void> {
+	const canvasDocument = documentCache?.canvasDocument ?? await readJsonCanvasDocument(app, file);
+	canvasDocument[DRAWING_DATA_KEY] = drawingData;
 	await writeJsonCanvasDocument(app, file, canvasDocument);
+
+	if (documentCache) {
+		documentCache.canvasDocument = canvasDocument;
+	}
 }
 
 export async function clearCanvasDrawingData(app: App, file: TFile): Promise<void> {

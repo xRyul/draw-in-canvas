@@ -1,5 +1,5 @@
-import {App, Notice, setIcon} from "obsidian";
-import {loadCanvasDrawingDataWithMetadata, saveCanvasDrawingData} from "./canvas-file";
+import {App, EventRef, Notice, setIcon} from "obsidian";
+import {loadCanvasDrawingDataWithMetadata, saveCanvasDrawingData, type CanvasDocumentCache} from "./canvas-file";
 import {CanvasTarget} from "./canvas-target";
 import {getTinyCanvasEdgeVisualScale} from "./canvas-edge-scale";
 import {NativeCanvasInteractionLimits} from "./canvas-limits";
@@ -88,13 +88,14 @@ import {
 import {shouldRenderStrokeAtLevelOfDetail} from "./stroke-render-lod";
 import {getStrokeRenderBatchKeyForStyle, getStrokeRenderItems} from "./stroke-render-batching";
 import {
+	DENSE_STROKE_RASTER_RENDER_THRESHOLD,
+	RASTER_RENDER_FRAME_BUDGET_MS,
+	RASTER_RENDER_TIME_CHECK_INTERVAL,
 	expandRasterRenderViewportBounds,
 	getRasterDevicePixelRatio,
 	getStrokeRasterRenderPlan,
-	RASTER_RENDER_FRAME_BUDGET_MS,
-	RASTER_RENDER_TIME_CHECK_INTERVAL,
 	shouldUseChunkedRasterStrokeRenderer,
-	shouldUseRasterStrokeRenderer,
+	shouldUseRasterStrokeRenderer
 } from "./stroke-raster-render";
 import {
 	doRasterTileBoundsIntersectAny,
@@ -163,7 +164,8 @@ const MIN_RESIZE_SCALE = 0.05;
 const TINY_ELEMENT_MIN_RESIZE_SCALE = 0.001;
 const RESIZE_SCALE_EPSILON = 0.001;
 const MIN_SCALED_STROKE_WIDTH = 0.001;
-const SAVE_DEBOUNCE_MS = 300;
+const SAVE_DEBOUNCE_MS = 800;
+const MAX_UNDO_HISTORY_ACTIONS = 500;
 const TOOLBAR_LONG_PRESS_MS = 450;
 const CAPTURE_LAYER_Z_INDEX = 3;
 const MIN_TOOLBAR_CONTROLS_Z_INDEX = CAPTURE_LAYER_Z_INDEX + 1;
@@ -392,6 +394,8 @@ interface EraserDragState {
 	erasedIndices: number[];
 	erasedStrokeIds: Set<string>;
 	originalIndexByStrokeId: Map<string, number>;
+	pendingPoints: StrokePoint[];
+	lastProcessedPoint: StrokePoint | null;
 }
 
 interface SelectionBounds {
@@ -511,6 +515,10 @@ export class DrawingLayer {
 	private readonly strokeById = new Map<string, CanvasStroke>();
 	private readonly strokeGroupById = new Map<string, SVGGElement>();
 	private readonly strokeBatchEls: SVGPathElement[] = [];
+	private lastRenderedBatchEl: SVGPathElement | null = null;
+	private lastRenderedBatchKey: string | null = null;
+	private readonly pendingCommitPreviewEls: (SVGGElement | null)[] = [];
+	private commitRenderFrameId: number | null = null;
 	private readonly strokeRasterEls: SVGForeignObjectElement[] = [];
 	private readonly strokeRasterTileEls: SVGForeignObjectElement[] = [];
 	private readonly rasterTileCache = new Map<string, RasterTileCacheRecord>();
@@ -526,6 +534,7 @@ export class DrawingLayer {
 	private readonly strokeSpatialIndex = new StrokeSpatialIndex();
 	private readonly strokePathCache = new StrokePathCache();
 	private captureEl: HTMLDivElement | null = null;
+	private captureParentEl: HTMLElement | null = null;
 	private svgEl: SVGSVGElement | null = null;
 	private strokeInteractionEl: HTMLElement | null = null;
 	private toolbarGroupEl: HTMLElement | null = null;
@@ -567,6 +576,7 @@ export class DrawingLayer {
 	private activeStrokePointerId: number | null = null;
 	private activeStrokePointerType: string | null = null;
 	private activeStrokeHasPressure = false;
+	private activeStrokePointMapper: CanvasPointMapper | null = null;
 	private readonly stylusPriorityPalmRejection = new StylusPriorityPalmRejection();
 	private activeStrokePreviewCommittedPointIndex = 0;
 	private readonly activeStrokePreviewChunkPathEls: SVGPathElement[] = [];
@@ -580,6 +590,9 @@ export class DrawingLayer {
 	private resizeState: StrokeResizeState | null = null;
 	private nativeSelectionDragState: NativeSelectionDragState | null = null;
 	private eraserDragState: EraserDragState | null = null;
+	private eraserHitTestFrameId: number | null = null;
+	private interactionCursorFrameId: number | null = null;
+	private pendingInteractionCursorEvent: PointerEvent | null = null;
 	private mutationObserver: MutationObserver | null = null;
 	private isObservingCanvasAttributes: boolean | null = null;
 	private domSyncFrameId: number | null = null;
@@ -592,6 +605,10 @@ export class DrawingLayer {
 	private renderedRasterViewportKey = "";
 	private saveTimeoutId: number | null = null;
 	private hasPendingSave = false;
+	private saveInFlight = false;
+	private pendingSelfWriteCount = 0;
+	private readonly canvasDocumentCache: CanvasDocumentCache = {canvasDocument: null};
+	private vaultModifyEventRef: EventRef | null = null;
 	private positionedEl: HTMLElement | null = null;
 	private previousPosition = "";
 	private suppressNextNativeUndoClick = false;
@@ -645,6 +662,19 @@ export class DrawingLayer {
 	}
 
 	async start(): Promise<void> {
+		this.vaultModifyEventRef = this.app.vault.on("modify", (modifiedFile) => {
+			if (modifiedFile.path !== this.target.file.path) {
+				return;
+			}
+
+			if (this.pendingSelfWriteCount > 0) {
+				this.pendingSelfWriteCount--;
+				return;
+			}
+
+			this.canvasDocumentCache.canvasDocument = null;
+		});
+
 		const loadResult = await loadCanvasDrawingDataWithMetadata(this.app, this.target.file, this.settings);
 		this.drawingData = loadResult.data;
 		this.hasPendingSave = loadResult.didBackfillStrokeHandwriting;
@@ -656,6 +686,20 @@ export class DrawingLayer {
 	}
 
 	async stop(): Promise<void> {
+		if (this.vaultModifyEventRef) {
+			this.app.vault.offref(this.vaultModifyEventRef);
+			this.vaultModifyEventRef = null;
+		}
+
+		if (this.saveTimeoutId !== null) {
+			window.clearTimeout(this.saveTimeoutId);
+			this.saveTimeoutId = null;
+		}
+
+		if (this.hasPendingSave) {
+			void this.saveNow();
+		}
+
 		this.disableDrawingMode();
 		this.closeBrushPopovers();
 		this.removeToolbarButton();
@@ -671,6 +715,24 @@ export class DrawingLayer {
 			this.domSyncFrameId = null;
 			this.pendingDomSyncFlags = null;
 		}
+
+		if (this.commitRenderFrameId !== null) {
+			window.cancelAnimationFrame(this.commitRenderFrameId);
+			this.commitRenderFrameId = null;
+		}
+
+		if (this.eraserHitTestFrameId !== null) {
+			window.cancelAnimationFrame(this.eraserHitTestFrameId);
+			this.eraserHitTestFrameId = null;
+		}
+
+		if (this.interactionCursorFrameId !== null) {
+			window.cancelAnimationFrame(this.interactionCursorFrameId);
+			this.interactionCursorFrameId = null;
+		}
+		this.pendingInteractionCursorEvent = null;
+
+		this.pendingCommitPreviewEls.length = 0;
 
 		this.disconnectRenderViewportObserver();
 
@@ -739,6 +801,8 @@ export class DrawingLayer {
 
 		this.captureEl?.remove();
 		this.captureEl = null;
+		this.captureParentEl?.classList.remove("draw-in-canvas-capturing");
+		this.captureParentEl = null;
 
 		this.syncBrushControlsMountState();
 
@@ -846,6 +910,7 @@ export class DrawingLayer {
 	private mountCaptureLayer(): void {
 		const captureParentEl = this.findCanvasWrapperEl();
 		this.ensurePositioned(captureParentEl);
+		captureParentEl.classList.add("draw-in-canvas-capturing");
 
 		const captureEl = activeDocument.createElement("div");
 		captureEl.classList.add("draw-in-canvas-capture-layer");
@@ -853,6 +918,7 @@ export class DrawingLayer {
 
 		captureParentEl.appendChild(captureEl);
 		this.captureEl = captureEl;
+		this.captureParentEl = captureParentEl;
 		this.hideStaleElements();
 
 		this.captureDisposers.push(
@@ -3432,6 +3498,128 @@ export class DrawingLayer {
 		});
 	}
 
+	// Fast path for the stroke-commit hot path. Full visible-scene rebuilds during
+	// rapid handwriting delay processing of the next stroke's input — felt as lag
+	// between the short strokes of letter writing. Committed strokes are almost
+	// always pure appends at the end of the render order, so new elements can be
+	// appended (merging into the trailing batch when the style matches) without
+	// touching the rest of the scene. Any deviation falls back to a full rebuild.
+	private tryRenderAppendedStrokes(): boolean {
+		if (!this.svgEl) {
+			return false;
+		}
+
+		if (this.renderedRasterViewportKey !== "" || this.strokeRasterEls.length > 0 || this.strokeRasterTileEls.length > 0) {
+			return false;
+		}
+
+		if (this.selectedStrokeIds.size > 0) {
+			return false;
+		}
+
+		const visibleStrokeIds = this.getVisibleStrokeIds();
+
+		// Element count never exceeds stroke count, so below the raster threshold
+		// the scene is guaranteed to stay on the incremental SVG path.
+		if (visibleStrokeIds.length >= DENSE_STROKE_RASTER_RENDER_THRESHOLD) {
+			return false;
+		}
+
+		const previousCount = this.renderedStrokeIds.length;
+
+		if (visibleStrokeIds.length < previousCount) {
+			return false;
+		}
+
+		for (let index = 0; index < previousCount; index++) {
+			if (this.renderedStrokeIds[index] !== visibleStrokeIds[index]) {
+				return false;
+			}
+		}
+
+		const anchor = this.getStrokeRenderAnchor();
+		const appendedStrokes: CanvasStroke[] = [];
+
+		for (let index = previousCount; index < visibleStrokeIds.length; index++) {
+			const stroke = this.findStroke(visibleStrokeIds[index] ?? "");
+
+			if (!stroke) {
+				return false;
+			}
+
+			appendedStrokes.push(stroke);
+		}
+
+		for (const stroke of appendedStrokes) {
+			this.appendRenderedStrokeEl(stroke, anchor);
+		}
+
+		return true;
+	}
+
+	private appendRenderedStrokeEl(stroke: CanvasStroke, anchor: ChildNode | null): void {
+		if (!this.svgEl) {
+			return;
+		}
+
+		const batchKey = this.getStrokeRenderBatchKey(stroke);
+
+		if (batchKey !== null) {
+			if (this.lastRenderedBatchEl
+				&& this.lastRenderedBatchKey === batchKey
+				&& this.lastRenderedBatchEl.isConnected) {
+				const pathData = this.getStrokeRenderPathData(stroke, true);
+
+				if (pathData.length > 0) {
+					const existingPathData = this.lastRenderedBatchEl.getAttribute("d") ?? "";
+					this.lastRenderedBatchEl.setAttribute("d", existingPathData.length > 0 ? `${existingPathData} ${pathData}` : pathData);
+					const strokeCount = Number(this.lastRenderedBatchEl.dataset.strokeCount ?? "1") + 1;
+					this.lastRenderedBatchEl.dataset.strokeCount = strokeCount.toString();
+				}
+			} else {
+				// A fresh single-stroke batch is visually identical to the group a full
+				// rebuild would create, and lets following same-style strokes merge in.
+				// Selection triggers a full re-render that normalizes the structure.
+				const batchEl = this.createStrokeBatchPathEl([stroke]);
+				this.svgEl.insertBefore(batchEl, anchor);
+				this.lastRenderedBatchEl = batchEl;
+				this.lastRenderedBatchKey = batchKey;
+			}
+		} else {
+			const groupEl = this.createStrokeGroupEl(stroke);
+			this.svgEl.insertBefore(groupEl, anchor);
+			this.lastRenderedBatchEl = null;
+			this.lastRenderedBatchKey = null;
+		}
+
+		this.renderedStrokeIds.push(stroke.id);
+	}
+
+	private scheduleCommittedStrokeRender(previewEl: SVGGElement | null): void {
+		this.pendingCommitPreviewEls.push(previewEl);
+
+		if (this.commitRenderFrameId !== null) {
+			return;
+		}
+
+		this.commitRenderFrameId = window.requestAnimationFrame(() => {
+			this.commitRenderFrameId = null;
+			this.flushCommittedStrokeRenders();
+		});
+	}
+
+	private flushCommittedStrokeRenders(): void {
+		for (const previewEl of this.pendingCommitPreviewEls.splice(0)) {
+			previewEl?.remove();
+		}
+
+		// Removing the preview and inserting the final elements happen in the same
+		// frame callback, so the stroke never visually disappears in between.
+		if (!this.tryRenderAppendedStrokes()) {
+			this.renderVisibleStrokeElements();
+		}
+	}
+
 	private renderVisibleStrokeElements(): void {
 		if (!this.svgEl) {
 			return;
@@ -3562,6 +3750,8 @@ export class DrawingLayer {
 		this.renderedStrokeIds = [];
 		this.renderedSelectedStrokeIds = [];
 		this.renderedRasterViewportKey = "";
+		this.lastRenderedBatchEl = null;
+		this.lastRenderedBatchKey = null;
 	}
 
 	private cancelPendingRasterRenders(): void {
@@ -4171,6 +4361,8 @@ private hasPendingRasterTileWork(): boolean {
 
 	private createStrokeSvgRenderFragment(renderItems: ReturnType<typeof getStrokeRenderItems>): DocumentFragment {
 		const fragment = activeDocument.createDocumentFragment();
+		let lastBatchEl: SVGPathElement | null = null;
+		let lastBatchKey: string | null = null;
 
 		for (const item of renderItems) {
 			if (item.type === "single") {
@@ -4178,6 +4370,8 @@ private hasPendingRasterTileWork(): boolean {
 
 				if (stroke) {
 					fragment.appendChild(this.createStrokeGroupEl(stroke));
+					lastBatchEl = null;
+					lastBatchKey = null;
 				}
 
 				continue;
@@ -4195,12 +4389,19 @@ private hasPendingRasterTileWork(): boolean {
 
 			if (strokes.length === 1 && firstStroke) {
 				fragment.appendChild(this.createStrokeGroupEl(firstStroke));
+				lastBatchEl = null;
+				lastBatchKey = null;
 				continue;
 			}
 
-			fragment.appendChild(this.createStrokeBatchPathEl(strokes));
+			const batchEl = this.createStrokeBatchPathEl(strokes);
+			fragment.appendChild(batchEl);
+			lastBatchEl = batchEl;
+			lastBatchKey = item.batchKey;
 		}
 
+		this.lastRenderedBatchEl = lastBatchEl;
+		this.lastRenderedBatchKey = lastBatchKey;
 		return fragment;
 	}
 
@@ -5156,7 +5357,11 @@ private hasPendingRasterTileWork(): boolean {
 			return false;
 		}
 
-		const toCanvasPoint = this.createCanvasPointMapper();
+		if (!this.activeStrokePointMapper) {
+			this.activeStrokePointMapper = this.createCanvasPointMapper();
+		}
+
+		const toCanvasPoint = this.activeStrokePointMapper;
 
 		if (!toCanvasPoint) {
 			return false;
@@ -6598,6 +6803,27 @@ private hasPendingRasterTileWork(): boolean {
 	};
 
 	private updateInteractionCursorFromEvent(event: PointerEvent): void {
+		// Cursor feedback only needs frame granularity, but pointermove (including
+		// pen hover) can fire several times per frame. Retain the latest event and
+		// hit-test once per animation frame instead.
+		this.pendingInteractionCursorEvent = event;
+
+		if (this.interactionCursorFrameId !== null) {
+			return;
+		}
+
+		this.interactionCursorFrameId = window.requestAnimationFrame(() => {
+			this.interactionCursorFrameId = null;
+			const pendingEvent = this.pendingInteractionCursorEvent;
+			this.pendingInteractionCursorEvent = null;
+
+			if (pendingEvent) {
+				this.applyInteractionCursorFromEvent(pendingEvent);
+			}
+		});
+	}
+
+	private applyInteractionCursorFromEvent(event: PointerEvent): void {
 		if (this.captureEl || this.isSpaceKeyPressed || isNativeCanvasContentTarget(event.target) || isCanvasControlTarget(event.target)) {
 			this.setInteractionCursor(null);
 			return;
@@ -6883,6 +7109,8 @@ private hasPendingRasterTileWork(): boolean {
 			erasedIndices: [],
 			erasedStrokeIds: new Set<string>(),
 			originalIndexByStrokeId,
+			pendingPoints: [],
+			lastProcessedPoint: point,
 		};
 
 		this.eraseStrokesAtPoint(point, this.eraserDragState);
@@ -6904,9 +7132,45 @@ private hasPendingRasterTileWork(): boolean {
 			const point = this.clientPointToCanvasPoint(coalescedEvent);
 
 			if (point) {
-				this.eraseStrokesAtPoint(point, state);
+				state.pendingPoints.push(point);
 			}
 		}
+
+		this.scheduleEraserHitTests();
+	}
+
+	private scheduleEraserHitTests(): void {
+		if (this.eraserHitTestFrameId !== null) {
+			return;
+		}
+
+		this.eraserHitTestFrameId = window.requestAnimationFrame(() => {
+			this.eraserHitTestFrameId = null;
+
+			if (this.eraserDragState) {
+				this.processEraserPendingPoints(this.eraserDragState);
+			}
+		});
+	}
+
+	private processEraserPendingPoints(state: EraserDragState): void {
+		// Hit tests within a fraction of the hit radius are redundant: coverage
+		// overlaps completely, so decimate them. Fast drags still hit everything
+		// along the path because consecutive processed points stay within the radius.
+		const epsilon = this.getCanvasUnitsForScreenPixels(MIN_HIT_TARGET_SIZE) / 2;
+
+		for (const point of state.pendingPoints) {
+			const last = state.lastProcessedPoint;
+
+			if (last && Math.hypot(point.x - last.x, point.y - last.y) < epsilon) {
+				continue;
+			}
+
+			state.lastProcessedPoint = point;
+			this.eraseStrokesAtPoint(point, state);
+		}
+
+		state.pendingPoints.length = 0;
 	}
 
 	private handleEraserPointerUp(event: PointerEvent): void {
@@ -6918,6 +7182,12 @@ private hasPendingRasterTileWork(): boolean {
 
 		event.preventDefault();
 		event.stopPropagation();
+
+		if (this.eraserHitTestFrameId !== null) {
+			window.cancelAnimationFrame(this.eraserHitTestFrameId);
+			this.eraserHitTestFrameId = null;
+		}
+		this.processEraserPendingPoints(state);
 
 		if (this.strokeInteractionEl?.hasPointerCapture(event.pointerId)) {
 			this.strokeInteractionEl.releasePointerCapture(event.pointerId);
@@ -7232,9 +7502,9 @@ private hasPendingRasterTileWork(): boolean {
 		this.activeStrokePointerId = null;
 		this.activeStrokePointerType = null;
 		this.activeStrokeHasPressure = false;
+		this.activeStrokePointMapper = null;
 		this.resetActiveStrokePreviewState();
-		activeStrokeGroupEl?.remove();
-		this.renderVisibleStrokeElements();
+		this.scheduleCommittedStrokeRender(activeStrokeGroupEl);
 		this.pushHistory({type: "add-stroke", stroke: cloneStroke(completedStroke)});
 		this.scheduleSave();
 	}
@@ -7834,6 +8104,11 @@ private hasPendingRasterTileWork(): boolean {
 
 	private pushHistory(action: DrawingHistoryAction): void {
 		this.undoStack.push(cloneHistoryAction(action));
+
+		if (this.undoStack.length > MAX_UNDO_HISTORY_ACTIONS) {
+			this.undoStack.splice(0, this.undoStack.length - MAX_UNDO_HISTORY_ACTIONS);
+		}
+
 		this.redoStack.length = 0;
 		this.syncCanvasUndoRedoButtons();
 	}
@@ -8326,28 +8601,13 @@ private hasPendingRasterTileWork(): boolean {
 	}
 
 	private createCanvasPointMapper(): CanvasPointMapper | null {
-		if (!this.svgEl) {
+		const svgEl = this.svgEl;
+
+		if (!svgEl) {
 			return null;
 		}
 
 		const nativeCanvas = this.getNativeCanvas();
-		let fallbackMapper: CanvasPointMapper | null = null;
-		const matrix = this.svgEl.getScreenCTM();
-
-		if (matrix) {
-			const inverseMatrix = matrix.inverse();
-			const point = this.svgEl.createSVGPoint();
-
-			fallbackMapper = (event: PointerEvent) => {
-				point.x = event.clientX;
-				point.y = event.clientY;
-				const canvasPoint = point.matrixTransform(inverseMatrix);
-				return createStrokePoint(canvasPoint.x, canvasPoint.y, event);
-			};
-		} else {
-			const rect = this.svgEl.getBoundingClientRect();
-			fallbackMapper = (event: PointerEvent) => createStrokePoint(event.clientX - rect.left, event.clientY - rect.top, event);
-		}
 
 		return (event: PointerEvent) => {
 			const nativePoint = getNativeCanvasPointFromEvent(nativeCanvas, event);
@@ -8356,7 +8616,22 @@ private hasPendingRasterTileWork(): boolean {
 				return createStrokePoint(nativePoint.x, nativePoint.y, event);
 			}
 
-			return fallbackMapper(event);
+			// The native conversion almost always succeeds, so the fallback matrix is
+			// computed lazily per use instead of eagerly per pointermove. Keeping it
+			// fresh also keeps pan/zoom mid-stroke correct on this rare path.
+			const matrix = svgEl.getScreenCTM();
+
+			if (matrix) {
+				const inverseMatrix = matrix.inverse();
+				const point = svgEl.createSVGPoint();
+				point.x = event.clientX;
+				point.y = event.clientY;
+				const canvasPoint = point.matrixTransform(inverseMatrix);
+				return createStrokePoint(canvasPoint.x, canvasPoint.y, event);
+			}
+
+			const rect = svgEl.getBoundingClientRect();
+			return createStrokePoint(event.clientX - rect.left, event.clientY - rect.top, event);
 		};
 	}
 
@@ -8374,18 +8649,30 @@ private hasPendingRasterTileWork(): boolean {
 	}
 
 	private async saveNow(): Promise<void> {
-		if (!this.hasPendingSave) {
+		if (this.saveInFlight) {
 			return;
 		}
 
-		this.hasPendingSave = false;
+		this.saveInFlight = true;
 
 		try {
-			await saveCanvasDrawingData(this.app, this.target.file, this.drawingData);
-		} catch (error) {
-			this.hasPendingSave = true;
-			console.error("Draw in canvas could not save strokes", error);
-			new Notice("Draw in canvas could not save strokes. See console for details.");
+			while (this.hasPendingSave) {
+				this.hasPendingSave = false;
+				this.pendingSelfWriteCount++;
+
+				try {
+					await saveCanvasDrawingData(this.app, this.target.file, this.drawingData, this.canvasDocumentCache);
+				} catch (error) {
+					this.pendingSelfWriteCount--;
+					this.canvasDocumentCache.canvasDocument = null;
+					this.hasPendingSave = true;
+					console.error("Draw in canvas could not save strokes", error);
+					new Notice("Draw in canvas could not save strokes. See console for details.");
+					break;
+				}
+			}
+		} finally {
+			this.saveInFlight = false;
 		}
 	}
 
