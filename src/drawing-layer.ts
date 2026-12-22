@@ -5109,8 +5109,57 @@ private hasPendingRasterTileWork(): boolean {
 		return getSvgPathFromStroke(outlinePoints);
 	}
 
+	private forwardTouchEventToNativeCanvas(event: PointerEvent): void {
+		event.preventDefault();
+		event.stopPropagation();
+
+		const canvasEl = this.captureParentEl?.querySelector(".canvas");
+
+		if (!canvasEl) {
+			return;
+		}
+
+		const forwardedEvent = new PointerEvent(event.type, {
+			pointerId: event.pointerId,
+			pointerType: event.pointerType,
+			clientX: event.clientX,
+			clientY: event.clientY,
+			screenX: event.screenX,
+			screenY: event.screenY,
+			button: event.button,
+			buttons: event.buttons,
+			pressure: event.pressure,
+			isPrimary: event.isPrimary,
+			bubbles: true,
+			cancelable: true,
+		});
+		canvasEl.dispatchEvent(forwardedEvent);
+	}
+
+	private shouldForwardTouchToNativeCanvas(event: PointerEvent): boolean {
+		return event.pointerType === "touch";
+	}
+
+	private handleCaptureTouchInput(event: PointerEvent): void {
+		// Finger input in drawing mode navigates the canvas instead of drawing.
+		// While a pen stroke is active, touch is swallowed rather than forwarded
+		// so palm contact cannot pan the canvas mid-stroke.
+		if (!this.activeStroke) {
+			this.forwardTouchEventToNativeCanvas(event);
+			return;
+		}
+
+		event.preventDefault();
+		event.stopPropagation();
+	}
+
 	private readonly handlePointerDown = (event: PointerEvent): void => {
 		this.observeDrawingInputPointerType(event);
+
+		if (this.shouldForwardTouchToNativeCanvas(event)) {
+			this.handleCaptureTouchInput(event);
+			return;
+		}
 
 		if (isPenEraserPointerEvent(event)) {
 			return;
@@ -5177,6 +5226,12 @@ private hasPendingRasterTileWork(): boolean {
 
 	private readonly handlePointerMove = (event: PointerEvent): void => {
 		this.observeDrawingInputPointerType(event);
+
+		if (this.shouldForwardTouchToNativeCanvas(event)) {
+			this.handleCaptureTouchInput(event);
+			return;
+		}
+
 		this.showPenCursorFromEvent(event);
 
 		if (this.shouldRejectPalmInput(event)) {
@@ -5200,6 +5255,11 @@ private hasPendingRasterTileWork(): boolean {
 
 	private readonly handlePointerUp = (event: PointerEvent): void => {
 		this.observeDrawingInputPointerType(event);
+
+		if (this.shouldForwardTouchToNativeCanvas(event)) {
+			this.handleCaptureTouchInput(event);
+			return;
+		}
 
 		if (this.shouldRejectPalmInput(event)) {
 			event.preventDefault();
